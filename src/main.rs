@@ -1,0 +1,656 @@
+#![windows_subsystem = "windows"]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::mem::size_of;
+use std::path::PathBuf;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetWindowPlacement, ShowWindow, TrackPopupMenu,
+    TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HICON, ICONINFO, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_MAXIMIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPLACEMENT, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+};
+
+const WM_TRAYICON: u32 = WM_APP + 1;
+const ID_TOGGLE_PAUSE: usize = 1001;
+const ID_AUTOSTART: usize = 1002;
+const ID_EXIT: usize = 1003;
+const HOTKEY_PAUSE: i32 = 1;
+const HOTKEY_TOGGLE_APP: i32 = 2;
+const APP_NAME: PCWSTR = w!("AutoWindowSize");
+const RUN_KEY_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+struct AppState {
+    paused: bool,
+    managed_windows: HashMap<isize, WINDOWPLACEMENT>,
+    disabled_apps: HashSet<String>,
+    tray_hwnd: HWND,
+    active_icon: HICON,
+    paused_icon: HICON,
+    app_disabled_icon: HICON,
+}
+
+fn disabled_apps_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AutoWindowSize").join("disabled_apps.txt")
+}
+
+fn load_disabled_apps() -> HashSet<String> {
+    let path = disabled_apps_path();
+    let Ok(content) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    content
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn save_disabled_apps(apps: &HashSet<String>) {
+    let path = disabled_apps_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut list: Vec<&str> = apps.iter().map(|s| s.as_str()).collect();
+    list.sort_unstable();
+    let _ = fs::write(path, list.join("\r\n"));
+}
+
+thread_local! {
+    static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn get_process_exe_name(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || size == 0 {
+            return None;
+        }
+        let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+        PathBuf::from(full_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+    }
+}
+
+fn is_eligible_window(hwnd: HWND, disabled_apps: &HashSet<String>) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_MAXIMIZEBOX.0) == 0 {
+            return false;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 256];
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Progman"
+                    | "WorkerW"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "TaskListThumbnailWnd"
+            ) {
+                return false;
+            }
+        }
+    }
+
+    if let Some(exe_name) = get_process_exe_name(hwnd) {
+        if disabled_apps.contains(&exe_name.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn restore_windows_except(state: &mut AppState, keep_hwnd: Option<HWND>) {
+    let keys_to_restore: Vec<isize> = state
+        .managed_windows
+        .keys()
+        .copied()
+        .filter(|&k| Some(k) != keep_hwnd.map(|h| h.0 as isize))
+        .collect();
+
+    for key in keys_to_restore {
+        if let Some(wp) = state.managed_windows.remove(&key) {
+            let hwnd = HWND(key as *mut core::ffi::c_void);
+            unsafe {
+                if IsWindow(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                    && IsZoomed(hwnd).as_bool()
+                {
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                }
+            }
+        }
+    }
+}
+
+fn handle_foreground_change(hwnd: HWND) {
+    STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        if state.paused {
+            return;
+        }
+
+        restore_windows_except(state, Some(hwnd));
+
+        let key = hwnd.0 as isize;
+        if state.managed_windows.contains_key(&key) {
+            return;
+        }
+
+        let fg_disabled = get_process_exe_name(hwnd)
+            .map(|n| state.disabled_apps.contains(&n.to_ascii_lowercase()))
+            .unwrap_or(false);
+        update_tray_appearance(state, fg_disabled);
+
+        if is_eligible_window(hwnd, &state.disabled_apps) {
+            unsafe {
+                let mut wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                    state.managed_windows.insert(key, wp);
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND && id_object == 0 && id_child == 0 {
+        handle_foreground_change(hwnd);
+    }
+}
+
+fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let exists = RegQueryValueExW(hkey, APP_NAME, None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+fn set_autostart(enable: bool) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_WRITE, &mut hkey).is_err() {
+            return;
+        }
+        if enable {
+            if let Ok(exe_path) = std::env::current_exe() {
+                let wide: Vec<u16> = format!("\"{}\"", exe_path.display())
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * size_of::<u16>(),
+                );
+                let _ = RegSetValueExW(hkey, APP_NAME, 0, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, APP_NAME);
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+fn create_tray_icon(bg: u32) -> HICON {
+    const SIZE: i32 = 16;
+    let mut pixels = [0u32; (SIZE * SIZE) as usize];
+    let fg = 0xFFFFFFFFu32; // White
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let idx = (y * SIZE + x) as usize;
+            let is_border = x == 0 || x == SIZE - 1 || y == 0 || y == SIZE - 1;
+            let is_inner_box = (x >= 3 && x <= 12 && (y == 4 || y == 12))
+                || (y >= 4 && y <= 12 && (x == 3 || x == 12))
+                || (y == 5 && x >= 3 && x <= 12);
+            if is_border {
+                pixels[idx] = 0x00000000;
+            } else if is_inner_box {
+                pixels[idx] = fg;
+            } else {
+                pixels[idx] = bg;
+            }
+        }
+    }
+
+    unsafe {
+        let color_bmp: HBITMAP = CreateBitmap(
+            SIZE,
+            SIZE,
+            1,
+            32,
+            Some(pixels.as_ptr() as *const core::ffi::c_void),
+        );
+        let mask_bits = [0u8; 32];
+        let mask_bmp: HBITMAP = CreateBitmap(
+            SIZE,
+            SIZE,
+            1,
+            1,
+            Some(mask_bits.as_ptr() as *const core::ffi::c_void),
+        );
+        let ii = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&ii).unwrap_or_default();
+        let _ = DeleteObject(color_bmp);
+        let _ = DeleteObject(mask_bmp);
+        icon
+    }
+}
+
+fn update_tray_appearance(state: &AppState, fg_disabled: bool) {
+    let (tip_text, icon) = if state.paused {
+        ("Auto Window Size (Paused - Ctrl+Alt+P)", state.paused_icon)
+    } else if fg_disabled {
+        ("Auto Window Size (OFF for this app - Ctrl+Alt+B)", state.app_disabled_icon)
+    } else {
+        ("Auto Window Size (Active - Ctrl+Alt+P)", state.active_icon)
+    };
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: state.tray_hwnd,
+        uID: 1,
+        uFlags: NIF_TIP | NIF_ICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    for (i, ch) in tip_text.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn show_tray_balloon(hwnd: HWND, title: &str, msg: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    for (i, ch) in title.encode_utf16().take(63).enumerate() {
+        nid.szInfoTitle[i] = ch;
+    }
+    for (i, ch) in msg.encode_utf16().take(255).enumerate() {
+        nid.szInfo[i] = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn toggle_pause() {
+    STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.paused = !state.paused;
+            if state.paused {
+                restore_windows_except(state, None);
+            }
+            update_tray_appearance(state, false);
+        }
+    });
+}
+
+fn toggle_foreground_app() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return;
+        }
+        let Some(exe_name) = get_process_exe_name(fg) else {
+            return;
+        };
+        let lower = exe_name.to_ascii_lowercase();
+        STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                let now_disabled = if state.disabled_apps.contains(&lower) {
+                    state.disabled_apps.remove(&lower);
+                    false
+                } else {
+                    state.disabled_apps.insert(lower);
+                    true
+                };
+                save_disabled_apps(&state.disabled_apps);
+
+                let key = fg.0 as isize;
+                if now_disabled {
+                    if let Some(wp) = state.managed_windows.remove(&key) {
+                        if IsWindow(fg).as_bool()
+                            && !IsIconic(fg).as_bool()
+                            && IsZoomed(fg).as_bool()
+                        {
+                            let _ = SetWindowPlacement(fg, &wp);
+                        }
+                    }
+                    show_tray_balloon(
+                        state.tray_hwnd,
+                        "Auto Window Size",
+                        &format!("OFF for {}", exe_name),
+                    );
+                } else {
+                    if !state.paused && is_eligible_window(fg, &state.disabled_apps) {
+                        let mut wp = WINDOWPLACEMENT {
+                            length: size_of::<WINDOWPLACEMENT>() as u32,
+                            ..Default::default()
+                        };
+                        if GetWindowPlacement(fg, &mut wp).is_ok() {
+                            state.managed_windows.insert(key, wp);
+                            let _ = ShowWindow(fg, SW_MAXIMIZE);
+                        }
+                    }
+                    show_tray_balloon(
+                        state.tray_hwnd,
+                        "Auto Window Size",
+                        &format!("ON for {}", exe_name),
+                    );
+                }
+                update_tray_appearance(state, now_disabled);
+            }
+        });
+    }
+}
+
+fn show_context_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+
+        let paused = STATE.with(|c| c.borrow().as_ref().map(|s| s.paused).unwrap_or(false));
+        let pause_label = if paused { w!("Resume") } else { w!("Pause") };
+        let _ = AppendMenuW(hmenu, MF_STRING, ID_TOGGLE_PAUSE, pause_label);
+
+        let autostart_flags = if is_autostart_enabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let _ = AppendMenuW(
+            hmenu,
+            autostart_flags,
+            ID_AUTOSTART,
+            w!("Start with Windows"),
+        );
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, ID_EXIT, w!("Exit"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAYICON => {
+            if lparam.0 as u32 == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            match wparam.0 as i32 {
+                HOTKEY_PAUSE => toggle_pause(),
+                HOTKEY_TOGGLE_APP => toggle_foreground_app(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                ID_TOGGLE_PAUSE => {
+                    toggle_pause();
+                }
+                ID_AUTOSTART => {
+                    let currently_enabled = is_autostart_enabled();
+                    set_autostart(!currently_enabled);
+                }
+                ID_EXIT => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    restore_windows_except(state, None);
+                }
+            });
+            let nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn main() {
+    unsafe {
+        let _mutex = CreateMutexW(None, true, w!("Local\\AutoWindowSizeMutex"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("AutoWindowSizeTrayClass");
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            class_name,
+            APP_NAME,
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .expect("Failed to create tray window");
+
+        let active_icon = create_tray_icon(0xFF1E88E5); // Blue
+        let paused_icon = create_tray_icon(0xFF757575); // Gray
+        let app_disabled_icon = create_tray_icon(0xFFFF9800); // Orange
+
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(AppState {
+                paused: false,
+                managed_windows: HashMap::new(),
+                disabled_apps: load_disabled_apps(),
+                tray_hwnd: hwnd,
+                active_icon,
+                paused_icon,
+                app_disabled_icon,
+            });
+        });
+
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: active_icon,
+            ..Default::default()
+        };
+        for (i, ch) in "Auto Window Size (Active - Ctrl+Alt+P)"
+            .encode_utf16()
+            .take(127)
+            .enumerate()
+        {
+            nid.szTip[i] = ch;
+        }
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let _ = RegisterHotKey(hwnd, HOTKEY_PAUSE, MOD_CONTROL | MOD_ALT, b'P' as u32);
+        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_APP, MOD_CONTROL | MOD_ALT, b'B' as u32);
+
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            handle_foreground_change(fg);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = UnregisterHotKey(hwnd, HOTKEY_PAUSE);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_APP);
+        if !hook.is_invalid() {
+            let _ = UnhookWinEvent(hook);
+        }
+        if !active_icon.is_invalid() {
+            let _ = DestroyIcon(active_icon);
+        }
+        if !paused_icon.is_invalid() {
+            let _ = DestroyIcon(paused_icon);
+        }
+        if !app_disabled_icon.is_invalid() {
+            let _ = DestroyIcon(app_disabled_icon);
+        }
+    }
+}
