@@ -2,9 +2,11 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::mem::size_of;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -13,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -24,26 +26,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_LBUTTON,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowPlacement,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPlacement,
     ShowWindow, TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE,
-    HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_MAXIMIZE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WINDOWPLACEMENT, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CMONITORS,
+    SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPLACEMENT, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_TOGGLE_PAUSE: usize = 1001;
 const ID_AUTOSTART: usize = 1002;
 const ID_EXIT: usize = 1003;
+const ID_EXPORT_DEBUG: usize = 1004;
 const HOTKEY_PAUSE: i32 = 1;
 const HOTKEY_TOGGLE_APP: i32 = 2;
 const TIMER_DEFERRED_MAXIMIZE: usize = 1;
@@ -59,6 +62,166 @@ struct AppState {
     paused_icon: HICON,
     app_disabled_icon: HICON,
     pending_maximize_hwnd: Option<isize>,
+}
+
+fn get_logs_dir() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent() {
+            let local_logs = parent.join("logs");
+            if fs::create_dir_all(&local_logs).is_ok() {
+                let test_file = local_logs.join("debug.log");
+                if OpenOptions::new().create(true).append(true).open(&test_file).is_ok() {
+                    return local_logs;
+                }
+            }
+        }
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let fallback = base.join("AutoWindowSize").join("logs");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn log_event(msg: &str) {
+    let log_path = get_logs_dir().join("debug.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 1_000_000 {
+            let old_path = log_path.with_file_name("debug.log.old");
+            let _ = fs::remove_file(&old_path);
+            let _ = fs::rename(&log_path, &old_path);
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(file, "[{secs}] {msg}");
+    }
+}
+
+fn read_reg_string(hkey: HKEY, name: PCWSTR) -> String {
+    unsafe {
+        let mut buf = [0u16; 256];
+        let mut size = (buf.len() * 2) as u32;
+        if RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok()
+        {
+            let len = (size as usize / 2).saturating_sub(1);
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn get_windows_version_string() -> String {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let product = read_reg_string(hkey, w!("ProductName"));
+            let display = read_reg_string(hkey, w!("DisplayVersion"));
+            let build = read_reg_string(hkey, w!("CurrentBuildNumber"));
+            let _ = RegCloseKey(hkey);
+            format!("{product} {display} (Build {build})").trim().to_string()
+        } else {
+            "Windows (unknown)".to_string()
+        }
+    }
+}
+
+fn export_debug_info(hwnd: HWND) {
+    let logs_dir = get_logs_dir();
+    let export_path = logs_dir.join("auto-window-size-debug.md");
+    let log_path = logs_dir.join("debug.log");
+
+    let (paused, managed_count, mut disabled_list) = STATE.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some(state) = borrow.as_ref() {
+            let list: Vec<String> = state.disabled_apps.iter().cloned().collect();
+            (state.paused, state.managed_windows.len(), list)
+        } else {
+            (false, 0, Vec::new())
+        }
+    });
+    disabled_list.sort();
+
+    let (monitors, screen_w, screen_h) = unsafe {
+        (
+            GetSystemMetrics(SM_CMONITORS),
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        )
+    };
+
+    let recent_logs = fs::read_to_string(&log_path)
+        .map(|content| {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = lines.len().saturating_sub(200);
+            lines[start..].join("\n")
+        })
+        .unwrap_or_else(|_| "(no logs yet)".to_string());
+
+    let report = format!(
+        "# Auto Window Size - Debug Info\n\n\
+        - **App Version:** {}\n\
+        - **OS:** {}\n\
+        - **Monitors:** {} (Primary: {}x{})\n\
+        - **Paused:** {}\n\
+        - **Managed Windows:** {}\n\
+        - **Disabled Apps:** {}\n\n\
+        ## Recent Logs (last 200 lines)\n\n\
+        ```text\n{}\n```\n",
+        env!("CARGO_PKG_VERSION"),
+        get_windows_version_string(),
+        monitors,
+        screen_w,
+        screen_h,
+        paused,
+        managed_count,
+        if disabled_list.is_empty() {
+            "(none)".to_string()
+        } else {
+            disabled_list.join(", ")
+        },
+        recent_logs
+    );
+
+    if fs::write(&export_path, report).is_ok() {
+        let wide_path: Vec<u16> = export_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        show_tray_balloon(hwnd, "Auto Window Size", "Debug info exported.");
+    }
 }
 
 fn disabled_apps_path() -> PathBuf {
@@ -180,6 +343,9 @@ fn restore_windows_except(state: &mut AppState, keep_hwnd: Option<HWND>) {
         .filter(|&k| Some(k) != keep_hwnd.map(|h| h.0 as isize))
         .collect();
 
+    if !keys_to_restore.is_empty() {
+        log_event(&format!("RESTORE count={}", keys_to_restore.len()));
+    }
     for key in keys_to_restore {
         if let Some(wp) = state.managed_windows.remove(&key) {
             let hwnd = HWND(key as *mut core::ffi::c_void);
@@ -196,6 +362,7 @@ fn restore_windows_except(state: &mut AppState, keep_hwnd: Option<HWND>) {
 }
 
 fn try_maximize_window(state: &mut AppState, hwnd: HWND) {
+    let exe = get_process_exe_name(hwnd).unwrap_or_else(|| "unknown".to_string());
     if is_eligible_window(hwnd, &state.disabled_apps) {
         unsafe {
             let mut wp = WINDOWPLACEMENT {
@@ -205,8 +372,11 @@ fn try_maximize_window(state: &mut AppState, hwnd: HWND) {
             if GetWindowPlacement(hwnd, &mut wp).is_ok() {
                 state.managed_windows.insert(hwnd.0 as isize, wp);
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                log_event(&format!("MAXIMIZE exe={exe}"));
             }
         }
+    } else {
+        log_event(&format!("SKIP_MAXIMIZE exe={exe}"));
     }
 }
 
@@ -239,6 +409,8 @@ fn handle_foreground_change(hwnd: HWND) {
         update_tray_appearance(state, fg_disabled);
 
         let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+        let exe = get_process_exe_name(hwnd).unwrap_or_else(|| "unknown".to_string());
+        log_event(&format!("FG_CHANGE exe={exe} lbutton={lbutton_down}"));
         if lbutton_down {
             state.pending_maximize_hwnd = Some(key);
             unsafe {
@@ -491,6 +663,7 @@ fn show_context_menu(hwnd: HWND) {
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, ID_EXPORT_DEBUG, w!("Export Debug Info"));
         let _ = AppendMenuW(hmenu, MF_STRING, ID_EXIT, w!("Exit"));
 
         let mut pt = POINT::default();
@@ -564,6 +737,9 @@ unsafe extern "system" fn wnd_proc(
                 ID_AUTOSTART => {
                     let currently_enabled = is_autostart_enabled();
                     set_autostart(!currently_enabled);
+                }
+                ID_EXPORT_DEBUG => {
+                    export_debug_info(hwnd);
                 }
                 ID_EXIT => {
                     let _ = DestroyWindow(hwnd);
