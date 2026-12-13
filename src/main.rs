@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_LBUTTON,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -31,12 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetWindowPlacement, ShowWindow, TrackPopupMenu,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HICON, ICONINFO, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_MAXIMIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPLACEMENT, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPlacement,
+    ShowWindow, TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE,
+    HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_MAXIMIZE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WINDOWPLACEMENT, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -45,6 +46,7 @@ const ID_AUTOSTART: usize = 1002;
 const ID_EXIT: usize = 1003;
 const HOTKEY_PAUSE: i32 = 1;
 const HOTKEY_TOGGLE_APP: i32 = 2;
+const TIMER_DEFERRED_MAXIMIZE: usize = 1;
 const APP_NAME: PCWSTR = w!("AutoWindowSize");
 const RUN_KEY_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -56,6 +58,7 @@ struct AppState {
     active_icon: HICON,
     paused_icon: HICON,
     app_disabled_icon: HICON,
+    pending_maximize_hwnd: Option<isize>,
 }
 
 fn disabled_apps_path() -> PathBuf {
@@ -192,6 +195,21 @@ fn restore_windows_except(state: &mut AppState, keep_hwnd: Option<HWND>) {
     }
 }
 
+fn try_maximize_window(state: &mut AppState, hwnd: HWND) {
+    if is_eligible_window(hwnd, &state.disabled_apps) {
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                state.managed_windows.insert(hwnd.0 as isize, wp);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+}
+
 fn handle_foreground_change(hwnd: HWND) {
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -200,6 +218,12 @@ fn handle_foreground_change(hwnd: HWND) {
         };
         if state.paused {
             return;
+        }
+
+        if state.pending_maximize_hwnd.take().is_some() {
+            unsafe {
+                let _ = KillTimer(state.tray_hwnd, TIMER_DEFERRED_MAXIMIZE);
+            }
         }
 
         restore_windows_except(state, Some(hwnd));
@@ -214,17 +238,14 @@ fn handle_foreground_change(hwnd: HWND) {
             .unwrap_or(false);
         update_tray_appearance(state, fg_disabled);
 
-        if is_eligible_window(hwnd, &state.disabled_apps) {
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+        if lbutton_down {
+            state.pending_maximize_hwnd = Some(key);
             unsafe {
-                let mut wp = WINDOWPLACEMENT {
-                    length: size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-                    state.managed_windows.insert(key, wp);
-                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                }
+                SetTimer(state.tray_hwnd, TIMER_DEFERRED_MAXIMIZE, 150, None);
             }
+        } else {
+            try_maximize_window(state, hwnd);
         }
     });
 }
@@ -509,6 +530,31 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == TIMER_DEFERRED_MAXIMIZE {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_DEFERRED_MAXIMIZE);
+                }
+                STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(state) = borrow.as_mut() else {
+                        return;
+                    };
+                    if state.paused {
+                        return;
+                    }
+                    if let Some(target_key) = state.pending_maximize_hwnd.take() {
+                        let target_hwnd = HWND(target_key as *mut core::ffi::c_void);
+                        unsafe {
+                            if GetForegroundWindow() == target_hwnd {
+                                try_maximize_window(state, target_hwnd);
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
@@ -593,6 +639,7 @@ fn main() {
                 active_icon,
                 paused_icon,
                 app_disabled_icon,
+                pending_maximize_hwnd: None,
             });
         });
 
