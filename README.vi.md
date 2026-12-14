@@ -10,6 +10,9 @@
   - Khi một cửa sổ ứng dụng bình thường (có nút Maximize) nhận focus, app lưu lại kích thước/vị trí ban đầu và phóng lớn (`SW_MAXIMIZE`).
   - Khi chuyển sang cửa sổ khác, cửa sổ trước đó tự động trở về kích thước/vị trí ban đầu.
   - Tự động bỏ qua Taskbar, Start Menu, Desktop, popup/dialog, và các cửa sổ vốn đã Maximize sẵn từ trước.
+- **Hiệu ứng nhận biết cửa sổ (Flash Active Window)**:
+  - Tự động phủ mờ nhẹ toàn bộ khung cửa sổ (tan dần mượt trong ~480ms) cho các cửa sổ thuộc ứng dụng đang bị loại trừ khỏi Auto Resize (`Ctrl + Alt + B`), giúp nhận biết ngay cửa sổ đang active kể cả trên màn hình lớn.
+  - Bật mặc định; có thể bật/tắt nhanh qua chuột phải icon Tray → **Flash Active Window**.
 - **Bật/Tắt theo từng ứng dụng**:
   - Bấm **`Ctrl + Alt + B`** để Bật/Tắt tự động phóng to cho riêng ứng dụng đang focus.
 - **Tạm dừng nhanh**:

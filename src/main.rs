@@ -9,9 +9,14 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateBitmap, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+    HBITMAP, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -33,13 +38,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowPlacement,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPlacement,
-    ShowWindow, TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE,
-    HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CMONITORS,
-    SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOWPLACEMENT, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    GetWindowThreadProcessId, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_TOPMOST, ICONINFO, LWA_ALPHA,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CMONITORS,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WINDOWPLACEMENT, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_POPUP,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -47,9 +55,15 @@ const ID_TOGGLE_PAUSE: usize = 1001;
 const ID_AUTOSTART: usize = 1002;
 const ID_EXIT: usize = 1003;
 const ID_EXPORT_DEBUG: usize = 1004;
+const ID_TOGGLE_FLASH_BORDER: usize = 1005;
 const HOTKEY_PAUSE: i32 = 1;
 const HOTKEY_TOGGLE_APP: i32 = 2;
 const TIMER_DEFERRED_MAXIMIZE: usize = 1;
+const TIMER_FLASH_BORDER: usize = 2;
+const FLASH_DURATION_MS: u32 = 480;
+const FLASH_TICK_MS: u32 = 30;
+const FLASH_PEAK_ALPHA: u8 = 45; // ~18% opacity
+const FLASH_TINT_COLOR: u32 = 0x00D47800; // BGR for #0078D4 (Windows Blue)
 const APP_NAME: PCWSTR = w!("AutoWindowSize");
 const RUN_KEY_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -58,6 +72,9 @@ struct AppState {
     managed_windows: HashMap<isize, WINDOWPLACEMENT>,
     disabled_apps: HashSet<String>,
     tray_hwnd: HWND,
+    flash_hwnd: HWND,
+    flash_border_enabled: bool,
+    flash_step: u32,
     active_icon: HICON,
     paused_icon: HICON,
     app_disabled_icon: HICON,
@@ -288,6 +305,24 @@ fn get_process_exe_name(hwnd: HWND) -> Option<String> {
     }
 }
 
+fn is_system_shell_window(hwnd: HWND) -> bool {
+    let mut class_buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+    matches!(
+        class_name.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "Windows.UI.Core.CoreWindow"
+            | "TaskListThumbnailWnd"
+    )
+}
+
 fn is_eligible_window(hwnd: HWND, disabled_apps: &HashSet<String>) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -308,21 +343,8 @@ fn is_eligible_window(hwnd: HWND, disabled_apps: &HashSet<String>) -> bool {
             return false;
         }
 
-        let mut class_buf = [0u16; 256];
-        let len = GetClassNameW(hwnd, &mut class_buf);
-        if len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "Progman"
-                    | "WorkerW"
-                    | "Windows.UI.Core.CoreWindow"
-                    | "TaskListThumbnailWnd"
-            ) {
-                return false;
-            }
+        if is_system_shell_window(hwnd) {
+            return false;
         }
     }
 
@@ -380,6 +402,121 @@ fn try_maximize_window(state: &mut AppState, hwnd: HWND) {
     }
 }
 
+fn flash_border_config_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AutoWindowSize").join("flash_border.txt")
+}
+
+fn load_flash_border_enabled() -> bool {
+    match fs::read_to_string(flash_border_config_path()) {
+        Ok(content) => !matches!(
+            content.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn save_flash_border_enabled(enabled: bool) {
+    let path = flash_border_config_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, if enabled { "true\n" } else { "false\n" });
+}
+
+unsafe extern "system" fn flash_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                let mut rect = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
+                let tint_brush = CreateSolidBrush(COLORREF(FLASH_TINT_COLOR));
+                FillRect(hdc, &rect, tint_brush);
+                let _ = DeleteObject(tint_brush);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn hide_flash_border(state: &AppState) {
+    unsafe {
+        let _ = KillTimer(state.tray_hwnd, TIMER_FLASH_BORDER);
+        let _ = ShowWindow(state.flash_hwnd, SW_HIDE);
+    }
+}
+
+fn trigger_flash_border(state: &mut AppState, target_hwnd: HWND) {
+    if !state.flash_border_enabled
+        || target_hwnd.0.is_null()
+        || target_hwnd == state.flash_hwnd
+        || target_hwnd == state.tray_hwnd
+    {
+        return;
+    }
+
+    unsafe {
+        if !IsWindow(target_hwnd).as_bool()
+            || !IsWindowVisible(target_hwnd).as_bool()
+            || IsIconic(target_hwnd).as_bool()
+            || is_system_shell_window(target_hwnd)
+        {
+            return;
+        }
+        let ex_style = GetWindowLongW(target_hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return;
+        }
+        let mut rect = RECT::default();
+        let dwm_ok = DwmGetWindowAttribute(
+            target_hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut core::ffi::c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !dwm_ok && GetWindowRect(target_hwnd, &mut rect).is_err() {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+
+        state.flash_step = 0;
+        let _ = SetLayeredWindowAttributes(
+            state.flash_hwnd,
+            COLORREF(0),
+            FLASH_PEAK_ALPHA / 2,
+            LWA_ALPHA,
+        );
+        let _ = SetWindowPos(
+            state.flash_hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(state.flash_hwnd, None, true);
+        SetTimer(state.tray_hwnd, TIMER_FLASH_BORDER, FLASH_TICK_MS, None);
+    }
+}
+
 fn handle_foreground_change(hwnd: HWND) {
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -389,6 +526,8 @@ fn handle_foreground_change(hwnd: HWND) {
         if state.paused {
             return;
         }
+
+        hide_flash_border(state);
 
         if state.pending_maximize_hwnd.take().is_some() {
             unsafe {
@@ -407,6 +546,10 @@ fn handle_foreground_change(hwnd: HWND) {
             .map(|n| state.disabled_apps.contains(&n.to_ascii_lowercase()))
             .unwrap_or(false);
         update_tray_appearance(state, fg_disabled);
+
+        if fg_disabled {
+            trigger_flash_border(state, hwnd);
+        }
 
         let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
         let exe = get_process_exe_name(hwnd).unwrap_or_else(|| "unknown".to_string());
@@ -650,6 +793,24 @@ fn show_context_menu(hwnd: HWND) {
         let pause_label = if paused { w!("Resume") } else { w!("Pause") };
         let _ = AppendMenuW(hmenu, MF_STRING, ID_TOGGLE_PAUSE, pause_label);
 
+        let flash_enabled = STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|s| s.flash_border_enabled)
+                .unwrap_or(true)
+        });
+        let flash_flags = if flash_enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let _ = AppendMenuW(
+            hmenu,
+            flash_flags,
+            ID_TOGGLE_FLASH_BORDER,
+            w!("Flash Active Window"),
+        );
+
         let autostart_flags = if is_autostart_enabled() {
             MF_STRING | MF_CHECKED
         } else {
@@ -725,6 +886,39 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
+            } else if wparam.0 == TIMER_FLASH_BORDER {
+                STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(state) = borrow.as_mut() else {
+                        return;
+                    };
+                    state.flash_step += 1;
+                    let total_steps = FLASH_DURATION_MS / FLASH_TICK_MS; // 16 steps (~480ms)
+                    if state.flash_step >= total_steps {
+                        unsafe {
+                            let _ = KillTimer(hwnd, TIMER_FLASH_BORDER);
+                            let _ = ShowWindow(state.flash_hwnd, SW_HIDE);
+                        }
+                    } else {
+                        // Fast rise (0..2), smooth quadratic ease-out (2..16)
+                        let alpha = match state.flash_step {
+                            0..=1 => FLASH_PEAK_ALPHA,
+                            s => {
+                                let fade_steps = (total_steps - 1) as f32;
+                                let t = (total_steps - s) as f32 / fade_steps;
+                                (FLASH_PEAK_ALPHA as f32 * t * t) as u8
+                            }
+                        };
+                        unsafe {
+                            let _ = SetLayeredWindowAttributes(
+                                state.flash_hwnd,
+                                COLORREF(0),
+                                alpha,
+                                LWA_ALPHA,
+                            );
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -733,6 +927,20 @@ unsafe extern "system" fn wnd_proc(
             match cmd {
                 ID_TOGGLE_PAUSE => {
                     toggle_pause();
+                }
+                ID_TOGGLE_FLASH_BORDER => {
+                    STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.flash_border_enabled = !state.flash_border_enabled;
+                            save_flash_border_enabled(state.flash_border_enabled);
+                            if !state.flash_border_enabled {
+                                unsafe {
+                                    let _ = KillTimer(hwnd, TIMER_FLASH_BORDER);
+                                    let _ = ShowWindow(state.flash_hwnd, SW_HIDE);
+                                }
+                            }
+                        }
+                    });
                 }
                 ID_AUTOSTART => {
                     let currently_enabled = is_autostart_enabled();
@@ -802,6 +1010,31 @@ fn main() {
         )
         .expect("Failed to create tray window");
 
+        let flash_class = w!("AutoWindowSizeFlashClass");
+        let flash_wc = WNDCLASSW {
+            lpfnWndProc: Some(flash_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: flash_class,
+            ..Default::default()
+        };
+        RegisterClassW(&flash_wc);
+
+        let flash_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            flash_class,
+            w!("AutoWindowSizeFlash"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .expect("Failed to create flash overlay window");
+
         let active_icon = create_tray_icon(0xFF1E88E5); // Blue
         let paused_icon = create_tray_icon(0xFF757575); // Gray
         let app_disabled_icon = create_tray_icon(0xFFFF9800); // Orange
@@ -812,6 +1045,9 @@ fn main() {
                 managed_windows: HashMap::new(),
                 disabled_apps: load_disabled_apps(),
                 tray_hwnd: hwnd,
+                flash_hwnd,
+                flash_border_enabled: load_flash_border_enabled(),
+                flash_step: 0,
                 active_icon,
                 paused_icon,
                 app_disabled_icon,

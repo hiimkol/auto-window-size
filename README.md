@@ -10,6 +10,9 @@ A lightweight Windows background utility (written in Rust + Win32 API) that auto
   - When a normal application window (with a Maximize button) gains focus, its original size/position is saved and the window is maximized (`SW_MAXIMIZE`).
   - When switching to another window, the previous window is automatically restored to its original size/position.
   - Automatically skips the Taskbar, Start Menu, Desktop, popups/dialogs, and windows that were already maximized.
+- **Flash Active Window**:
+  - Highlights windows belonging to apps excluded from Auto Resize (`Ctrl + Alt + B`) with a subtle translucent tint flash (~480ms smooth fade-out), making it easy to spot active windows even on large monitors.
+  - Enabled by default; toggleable via right-click Tray icon → **Flash Active Window**.
 - **Per-App Toggle**:
   - Press **`Ctrl + Alt + B`** to toggle auto-resize ON/OFF for the currently focused application.
 - **Quick Pause**:
