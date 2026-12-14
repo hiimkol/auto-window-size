@@ -527,7 +527,13 @@ fn handle_foreground_change(hwnd: HWND) {
             return;
         }
 
-        hide_flash_border(state);
+        let is_shell_or_tool = unsafe {
+            is_system_shell_window(hwnd)
+                || ((GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOOLWINDOW.0) != 0
+        };
+        if !is_shell_or_tool {
+            hide_flash_border(state);
+        }
 
         if state.pending_maximize_hwnd.take().is_some() {
             unsafe {
